@@ -5,6 +5,7 @@ import pathlib
 import hashlib
 import sys
 import pandas as pd
+import SimpleITK as sitk
 
 # Add the script source directory to the path so that we can import
 sys.path.append(str(pathlib.Path(__file__).parent.parent.absolute() / "Python/scripts"))
@@ -47,13 +48,13 @@ class TestScripts:
                 "per_file_data_characteristics.csv",
                 "per_file",
                 "characterize_data_user_defaults.json",
-                "561519272943948754e5a78a043b66dd",
+                "39ef6b5dcbb2c0572ec241954af5c48c",
             ),
             (
                 "per_series_data_characteristics.csv",
                 "per_series",
                 "characterize_data_user_defaults.json",
-                "9c6aa0ff16e78f7e3d808531caf8cd91",
+                "2707f4fba58ffe1384d3fc1e400936ff",
             ),
         ],
     )
@@ -109,3 +110,35 @@ class TestScripts:
             )
             == result_md5hash
         )
+
+    def test_float_precision_mixed_2d_3d(self, tmp_path):
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        img_2d = sitk.Image(10, 12, sitk.sitkUInt8)
+        img_2d.SetSpacing([0.123456, 0.654321])
+        img_3d = sitk.Image(10, 12, 5, sitk.sitkFloat32)
+        img_3d.SetSpacing([0.123456, 0.654321, 1.987654])
+        sitk.WriteImage(img_2d, data_dir / "image_2d.mha")
+        sitk.WriteImage(img_3d, data_dir / "image_3d.mha")
+        output_file = tmp_path / "output" / "report.csv"
+        assert (
+            characterize_data(
+                [
+                    str(data_dir),
+                    str(output_file),
+                    "per_file",
+                    "--disable_tqdm",
+                    "--float_precision",
+                    "3",
+                ]
+            )
+            == 0
+        )
+        df = pd.read_csv(output_file)
+        assert "axis direction " not in df.columns
+        spacings = {
+            pathlib.Path(eval(row["files"])[0]).name: eval(row["image spacing"])
+            for _, row in df.iterrows()
+        }
+        assert spacings["image_2d.mha"] == (0.123, 0.654)
+        assert spacings["image_3d.mha"] == (0.123, 0.654, 1.988)

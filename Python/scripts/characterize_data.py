@@ -1206,15 +1206,19 @@ def characterize_data(argv=None):
     float_format_str = None
     if args.float_precision:
         float_format_str = f"%.{args.float_precision}f"
-        df["image spacing"] = df["image spacing"].apply(
-            lambda x: np.round(x, decimals=args.float_precision)
-        )
-        df["image origin"] = df["image origin"].apply(
-            lambda x: np.round(x, decimals=args.float_precision)
-        )
-        df["axis direction "] = df["axis direction"].apply(
-            lambda x: np.round(x, decimals=args.float_precision)
-        )
+        # Round the tuple entries, keeping them as tuples of python floats. Rows
+        # for problematic files contain NaN instead of a tuple, leave those as is.
+        # Don't use np.round on the original tuple because it changes its type to
+        # a numpy array and we want the type to be consistent whether rounding is
+        # applied or not.
+        for column in ["image spacing", "image origin", "axis direction"]:
+            df[column] = df[column].apply(
+                lambda x: (
+                    tuple(round(float(v), args.float_precision) for v in x)
+                    if isinstance(x, tuple)
+                    else x
+                )
+            )
     df.to_csv(args.output_file, index=False, float_format=float_format_str)
 
     # minimal analysis on the image information, detect image duplicates and plot the image size,
