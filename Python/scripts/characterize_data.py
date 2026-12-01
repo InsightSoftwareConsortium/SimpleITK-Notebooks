@@ -40,6 +40,7 @@ import json
 import shutil
 import subprocess
 import concurrent.futures
+from concurrent.futures.process import BrokenProcessPool
 from tqdm import tqdm
 import platform
 import copy
@@ -381,19 +382,20 @@ def inspect_files(
         # bar is disabled if disable_tqdm is True, for example when scheduling a job on a cluster in which case there
         # is no person looking at the progress.
         tqdm_total = len(all_file_names)
-        for file_name, future in tqdm(
-            zip(all_file_names, concurrent.futures.as_completed(futures)),
+        # as_completed returns the futures in the order they finish and not the order they were
+        # submitted. This is fine as each result contains the name of the file it describes.
+        # inspect_single_file does not raise exceptions, problematic files are reported as a
+        # result with only the file name. An exception raised here is therefore a failure of
+        # the process pool (e.g. a worker process died) and aborts the run.
+        for future in tqdm(
+            concurrent.futures.as_completed(futures),
             total=tqdm_total,
             maxinterval=60,
             miniters=tqdm_total // 10,
             disable=disable_tqdm,
             file=sys.stdout,
         ):
-            try:
-                result = future.result()
-                res.append(result)
-            except Exception as e:
-                print(f"Failed process for {file_name}", file=sys.stderr)
+            res.append(future.result())
     return pd.DataFrame(res)
 
 
@@ -584,7 +586,10 @@ def inspect_series(
             try:
                 result = future.result()
                 all_series_files[result[0]].append(result[1])
-            except Exception as e:
+            except BrokenProcessPool:
+                # A worker process died, all remaining futures will fail too, abort.
+                raise
+            except Exception:
                 pass
 
     # Get list of dictionaries describing the results and then combine into a dataframe, faster
@@ -610,19 +615,20 @@ def inspect_series(
         # bar is disabled if disable_tqdm is True, for example when scheduling a job on a cluster in which case there
         # is no person looking at the progress.
         tqdm_total = len(all_series_files)
-        for file_names, future in tqdm(
-            zip(all_series_files.values(), concurrent.futures.as_completed(futures)),
+        # as_completed returns the futures in the order they finish and not the order they were
+        # submitted. This is fine as each result contains the names of the files it describes.
+        # inspect_single_series does not raise exceptions, problematic series are reported as a
+        # result with only the file names. An exception raised here is therefore a failure of
+        # the process pool (e.g. a worker process died) and aborts the run.
+        for future in tqdm(
+            concurrent.futures.as_completed(futures),
             total=tqdm_total,
             maxinterval=60,
             miniters=tqdm_total // 10,
             disable=disable_tqdm,
             file=sys.stdout,
         ):
-            try:
-                result = future.result()
-                res.append(result)
-            except Exception as e:
-                print(f"Failed process for {file_names}", file=sys.stderr)
+            res.append(future.result())
     return pd.DataFrame(res)
 
 
