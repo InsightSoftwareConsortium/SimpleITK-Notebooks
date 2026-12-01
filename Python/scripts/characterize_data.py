@@ -671,6 +671,8 @@ def image_to_thumbnail(img, thumbnail_sizes, interpolator, projection_axis):
         channels = [
             sitk.VectorIndexSelectionCast(img, i, sitk.sitkFloat32) for i in range(3)
         ]
+        # Multi-component images are assumed to have components in [0,255], normalize to [0,1]
+        # for the gamma correction below.
         # linear mapping
         I = (
             1
@@ -678,13 +680,12 @@ def image_to_thumbnail(img, thumbnail_sizes, interpolator, projection_axis):
             * (0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2])
         )
         # nonlinear gamma correction
-        I = (
-            I * sitk.Cast(I <= 0.0031308, sitk.sitkFloat32) * 12.92
-            + I ** (1 / 2.4) * sitk.Cast(I > 0.0031308, sitk.sitkFloat32) * 1.055
-            - 0.055
-        )
+        I = I * sitk.Cast(I <= 0.0031308, sitk.sitkFloat32) * 12.92 + (
+            I ** (1 / 2.4) * 1.055 - 0.055
+        ) * sitk.Cast(I > 0.0031308, sitk.sitkFloat32)
         img = sitk.Cast(sitk.RescaleIntensity(I), sitk.sitkUInt8)
     else:
+        arr_view = sitk.GetArrayViewFromImage(img)
         if img.GetPixelID() != sitk.sitkUInt8:
             # To deal with high dynamic range images that also contain outlier intensities
             # we use window-level intensity mapping and set the window:
@@ -695,33 +696,43 @@ def image_to_thumbnail(img, thumbnail_sizes, interpolator, projection_axis):
             # whisker plots to define whisker lengths).
             w = 1.5
             min_val, q1_val, q3_val, max_val = np.percentile(
-                sitk.GetArrayViewFromImage(img).ravel(), [0, 25, 75, 100]
+                arr_view.ravel(), [0, 25, 75, 100]
             )
-            min_max = [
-                np.max([(1.0 + w) * q1_val - w * q3_val, min_val]),
-                np.min([(1.0 + w) * q3_val - w * q1_val, max_val]),
-            ]
-            wl_image = sitk.IntensityWindowing(
-                img,
-                windowMinimum=min_max[0],
-                windowMaximum=min_max[1],
-                outputMinimum=0.0,
-                outputMaximum=255.0,
-            )
-            img = sitk.Cast(wl_image, sitk.sitkUInt8)
+            window_min = max((1.0 + w) * q1_val - w * q3_val, min_val)
+            window_max = min((1.0 + w) * q3_val - w * q1_val, max_val)
+            # When more than half of the pixels have the same value (e.g. mostly
+            # background) Q1 equals Q3, the window is empty and all of the intensity
+            # information is lost, use the full intensity range instead.
+            if window_max <= window_min:
+                window_min, window_max = min_val, max_val
         else:  # pixel type of uint8
-            img = sitk.IntensityWindowing(
-                img,  # numpy returns its own type np.uint8 which isn't converted implicitly by SimpleITK
-                windowMinimum=int(np.min(sitk.GetArrayViewFromImage(img))),
-                windowMaximum=int(np.max(sitk.GetArrayViewFromImage(img))),
+            window_min = np.min(arr_view)
+            window_max = np.max(arr_view)
+        if window_max > window_min:
+            # numpy returns its own types (e.g. np.uint8) which aren't converted implicitly by SimpleITK
+            img = sitk.Cast(
+                sitk.IntensityWindowing(
+                    img,
+                    windowMinimum=float(window_min),
+                    windowMaximum=float(window_max),
+                    outputMinimum=0.0,
+                    outputMaximum=255.0,
+                ),
+                sitk.sitkUInt8,
             )
+        else:  # constant image, nothing to window
+            constant_image = sitk.Image(img.GetSize(), sitk.sitkUInt8)
+            constant_image.CopyInformation(img)
+            img = constant_image
     # Computations below are simplified if we assume image axes are the
     # standard basis. This is reasonable for the purpose of creating a
     # thumbnail, even when it does not match the actual image information.
     # We therefor enforce it here.
     img.SetDirection([1, 0, 0, 1])
+    # Use max(..., 1) so that images with a single pixel along an axis and thumbnails
+    # with a single pixel along an axis do not result in a zero or infinite spacing.
     new_spacing = [
-        ((osz - 1) * ospc) / (nsz - 1)
+        (max(osz - 1, 1) * ospc) / max(nsz - 1, 1)
         for ospc, osz, nsz in zip(img.GetSpacing(), img.GetSize(), thumbnail_sizes)
     ]
     new_spacing = [max(new_spacing)] * img.GetDimension()

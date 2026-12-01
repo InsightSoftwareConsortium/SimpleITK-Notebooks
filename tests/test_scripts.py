@@ -5,13 +5,18 @@ import pytest
 import pathlib
 import hashlib
 import sys
+import numpy as np
 import pandas as pd
 import SimpleITK as sitk
 
 # Add the script source directory to the path so that we can import
 sys.path.append(str(pathlib.Path(__file__).parent.parent.absolute() / "Python/scripts"))
 
-from characterize_data import characterize_data, _set_single_thread
+from characterize_data import (
+    characterize_data,
+    _set_single_thread,
+    image_to_thumbnail,
+)
 
 
 class TestScripts:
@@ -191,3 +196,51 @@ class TestScripts:
         finally:
             sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(original_num_threads)
         assert num_threads == 1
+
+    def test_thumbnail_mostly_constant_image_retains_intensity_variation(self):
+        # More than 75% of the pixels have the same value so Q1 == Q3, the window
+        # level interval must not collapse and discard the intensity information.
+        arr = np.full((16, 16), 100, dtype=np.uint16)
+        arr.ravel()[:25] = 100 + np.arange(25) * 15
+        thumbnail = image_to_thumbnail(
+            sitk.GetImageFromArray(arr), [16, 16], sitk.sitkNearestNeighbor, 2
+        )
+        assert len(np.unique(sitk.GetArrayViewFromImage(thumbnail))) == 25
+
+    def test_thumbnail_constant_image(self):
+        thumbnail = image_to_thumbnail(
+            sitk.Image(10, 10, sitk.sitkUInt16) + 7, [10, 10], sitk.sitkLinear, 2
+        )
+        assert thumbnail.GetSize() == (10, 10)
+        assert len(np.unique(sitk.GetArrayViewFromImage(thumbnail))) == 1
+
+    def test_thumbnail_single_pixel_size(self):
+        thumbnail = image_to_thumbnail(
+            sitk.Image(20, 10, sitk.sitkUInt8), [1, 1], sitk.sitkNearestNeighbor, 2
+        )
+        assert thumbnail.GetSize() == (1, 1)
+
+    def test_thumbnail_color_image_to_gray(self):
+        # Compare the conversion from RGB to gray (sRGB gamma correction) to a numpy reference.
+        rng = np.random.default_rng(0)
+        rgb = rng.integers(0, 256, (16, 16, 3), dtype=np.uint8)
+        # very dark pixels use the linear part of the gamma correction
+        rgb[0, 0] = (0, 0, 0)
+        rgb[0, 1] = (1, 0, 0)
+        rgb[0, 2] = (0, 1, 0)
+        intensity = (
+            0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+        ) / 255.0
+        gamma_corrected = np.where(
+            intensity <= 0.0031308,
+            12.92 * intensity,
+            1.055 * intensity ** (1 / 2.4) - 0.055,
+        )
+        expected = (
+            (gamma_corrected - gamma_corrected.min())
+            / (gamma_corrected.max() - gamma_corrected.min())
+            * 255
+        )
+        image = sitk.GetImageFromArray(rgb, isVector=True)
+        thumbnail = image_to_thumbnail(image, [16, 16], sitk.sitkNearestNeighbor, 2)
+        assert np.abs(sitk.GetArrayViewFromImage(thumbnail) - expected).max() < 1.5
