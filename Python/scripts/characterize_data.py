@@ -138,6 +138,15 @@ class RawDescriptionAndDefaultHelpFormatter(
     pass
 
 
+def _set_single_thread():
+    # Used as the initializer of the process pool executors. The global default
+    # number of threads is a per process setting. Worker processes inherit it from
+    # the parent only when started with fork. With spawn or forkserver (the default
+    # on macOS and Windows, and on Linux with Python 3.14 and later) the workers
+    # start with SimpleITK's default and we need to set it in each worker.
+    sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1)
+
+
 def inspect_grayscale_image(sitk_image, image_info):
     np_arr_view = sitk.GetArrayViewFromImage(sitk_image)
     image_info["MD5 intensity hash"] = hashlib.md5(np_arr_view).hexdigest()
@@ -350,7 +359,9 @@ def inspect_files(
     # Get list of dictionaries describing the results and then combine into a dataframe, faster
     # than appending to the dataframe one by one. Use parallel processing to speed things up.
     res = []
-    with concurrent.futures.ProcessPoolExecutor(max_processes) as executor:
+    with concurrent.futures.ProcessPoolExecutor(
+        max_processes, initializer=_set_single_thread
+    ) as executor:
         futures = (
             executor.submit(
                 partial(
@@ -553,7 +564,9 @@ def inspect_series(
         all_file_names += [
             os.path.join(os.path.abspath(dir_name), fname) for fname in file_names
         ]
-    with concurrent.futures.ProcessPoolExecutor(max_processes) as executor:
+    with concurrent.futures.ProcessPoolExecutor(
+        max_processes, initializer=_set_single_thread
+    ) as executor:
         futures = (
             executor.submit(
                 partial(
@@ -577,7 +590,9 @@ def inspect_series(
     # Get list of dictionaries describing the results and then combine into a dataframe, faster
     # than appending to the dataframe one by one.
     res = []
-    with concurrent.futures.ProcessPoolExecutor(max_processes) as executor:
+    with concurrent.futures.ProcessPoolExecutor(
+        max_processes, initializer=_set_single_thread
+    ) as executor:
         futures = (
             executor.submit(
                 partial(
@@ -1118,7 +1133,9 @@ def characterize_data(argv=None):
     # The combination of these two parallelization approaches can potentially be
     # detrimental, as each of N processes creates M threads which can overwhelm a
     # system if it has less than NM cores. We therefor configure SimpleITK to work
-    # in a single threaded fashion and only use process level parallelization.
+    # in a single threaded fashion and only use process level parallelization. The
+    # worker processes are configured when they are created (initializer=_set_single_thread),
+    # as they do not necessarily inherit this setting from the parent process.
     sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1)
 
     thumbnail_settings = {}

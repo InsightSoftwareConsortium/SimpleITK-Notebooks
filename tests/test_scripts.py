@@ -1,3 +1,4 @@
+import concurrent.futures
 import os
 
 import pytest
@@ -10,7 +11,7 @@ import SimpleITK as sitk
 # Add the script source directory to the path so that we can import
 sys.path.append(str(pathlib.Path(__file__).parent.parent.absolute() / "Python/scripts"))
 
-from characterize_data import characterize_data
+from characterize_data import characterize_data, _set_single_thread
 
 
 class TestScripts:
@@ -150,7 +151,7 @@ class TestScripts:
         # (e.g. float_precision) were not set.
         data_dir = tmp_path / "data"
         data_dir.mkdir()
-        sitk.WriteImage(sitk.Image(10, 12, sitk.sitkUInt8), str(data_dir / "image.png"))
+        sitk.WriteImage(sitk.Image(10, 12, sitk.sitkUInt8), data_dir / "image.png")
         saved_settings = []
         configuration_args = []
         for run in ["first", "second"]:
@@ -174,3 +175,19 @@ class TestScripts:
             saved_settings.append(settings_files[0])
             configuration_args = ["--configuration_file", str(settings_files[0])]
         assert saved_settings[0].read_text() == saved_settings[1].read_text()
+
+    def test_worker_processes_single_threaded(self):
+        # Worker processes do not necessarily inherit the parent's global thread
+        # setting (spawn/forkserver start methods), the pool must configure them.
+        original_num_threads = sitk.ProcessObject.GetGlobalDefaultNumberOfThreads()
+        sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(2)
+        try:
+            with concurrent.futures.ProcessPoolExecutor(
+                1, initializer=_set_single_thread
+            ) as executor:
+                num_threads = executor.submit(
+                    sitk.ProcessObject.GetGlobalDefaultNumberOfThreads
+                ).result()
+        finally:
+            sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(original_num_threads)
+        assert num_threads == 1
