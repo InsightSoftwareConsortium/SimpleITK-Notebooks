@@ -142,3 +142,35 @@ class TestScripts:
         }
         assert spacings["image_2d.mha"] == (0.123, 0.654)
         assert spacings["image_3d.mha"] == (0.123, 0.654, 1.988)
+
+    @pytest.mark.parametrize("extra_args", [[], ["--float_precision", "3"]])
+    def test_saved_settings_reusable_as_configuration(self, extra_args, tmp_path):
+        # Regression test: the settings file saved by a run must be usable as the
+        # configuration file of a subsequent run, also when optional parameters
+        # (e.g. float_precision) were not set.
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        sitk.WriteImage(sitk.Image(10, 12, sitk.sitkUInt8), str(data_dir / "image.png"))
+        saved_settings = []
+        configuration_args = []
+        for run in ["first", "second"]:
+            output_dir = tmp_path / run
+            assert (
+                characterize_data(
+                    [
+                        str(data_dir),
+                        str(output_dir / "report.csv"),
+                        "per_file",
+                        "--disable_tqdm",
+                        "--max_processes",
+                        "3",
+                    ]
+                    + (extra_args if run == "first" else configuration_args)
+                )
+                == 0
+            )
+            settings_files = list(output_dir.glob("*characterize_data_settings.json"))
+            assert len(settings_files) == 1
+            saved_settings.append(settings_files[0])
+            configuration_args = ["--configuration_file", str(settings_files[0])]
+        assert saved_settings[0].read_text() == saved_settings[1].read_text()

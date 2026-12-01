@@ -96,6 +96,10 @@ def load_optional_parameters(file_name, parser):
         # Convert dictionary to equivalent commandline entries
         # prepend -- to keys as these are optional argparse parameters
         for key, val in configuration_dict.items():
+            # null values (e.g. unset optional parameters in a saved settings
+            # file) mean "use the default", so they are ignored
+            if val is None:
+                continue
             # boolean flags added only if they are true
             if type(val) == bool:
                 if val:
