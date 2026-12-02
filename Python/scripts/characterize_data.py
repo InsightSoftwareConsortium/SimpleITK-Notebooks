@@ -514,9 +514,9 @@ def get_series_key_fname(file_name, additional_series_tags):
     reader.ReadImageInformation()
     sid = reader.GetMetaData("0020|000e")
     study = reader.GetMetaData("0020|000d")
-    key = f"{sid}:{study}"
-    key += ":".join(
-        [
+    key = ":".join(
+        [sid, study]
+        + [
             reader.GetMetaData(k) if reader.HasMetaDataKey(k) else " "
             for k in additional_series_tags
         ]
