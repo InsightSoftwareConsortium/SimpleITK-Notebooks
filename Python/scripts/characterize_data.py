@@ -289,7 +289,8 @@ def inspect_single_file(
                                        std intensity,
                                        meta data_1...meta_data_n,
                                        external_program_res_1...external_program_res_m
-    If the given file is not readable by SimpleITK, the only entry in the dictionary
+    If the given file is not readable by SimpleITK, or an error occurs while inspecting
+    the image (e.g. 4D images are not supported), the only entry in the dictionary
     will be the "files" entry.
     """
     # Using a list so that returned csv is consistent with the series based analysis (an
@@ -312,7 +313,9 @@ def inspect_single_file(
             except Exception:
                 file_info[k] = "failed"
     except Exception:
-        pass
+        # Discard partial information, so that all rows with more than the file name(s)
+        # contain complete information (including the thumbnail when requested).
+        file_info = {"files": [file_name]}
     return file_info
 
 
@@ -480,7 +483,9 @@ def inspect_single_series(series_data, meta_data_info={}, thumbnail_settings={})
                     img.SetMetaData(k, reader.GetMetaData(0, k))
             inspect_image(img, series_info, meta_data_info, thumbnail_settings)
     except Exception:
-        pass
+        # Discard partial information, so that all rows with more than the file names
+        # contain complete information (including the thumbnail when requested).
+        series_info = {"files": series_info["files"]}
     return series_info
 
 
@@ -921,6 +926,7 @@ def characterize_data(argv=None):
            e.g. specifying BMPImageIO and the file is in jpg format.
         d. The image is not a scalar image or a 3 or 4 element vector image (assumed to be RGB
            and RGBA respectively), e.g. an image with 2, or 5 and more components.
+        e. An error occurred while inspecting the image, e.g. 4D images are not supported.
     These empty lines will not be included in the output csv if the
     --ignore_problems flag is set.
 
