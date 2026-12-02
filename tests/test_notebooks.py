@@ -7,6 +7,7 @@ import warnings
 import markdown
 import re
 import urllib.request
+import http.client
 
 from comment_parser.parsers.common import Comment
 from comment_spell_check.comment_spell_check import spell_check_comment
@@ -262,7 +263,7 @@ class Test_notebooks(object):
                         # mimic a web browser request, otherwise some sites return
                         # "HTTP Error 403: Forbidden" to prevent web scraping
                         urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}))
-                    except URLError:
+                    except (URLError, http.client.HTTPException, OSError):
                         broken_links.append(url)
                 if broken_links:
                     cells_and_broken_links.append((broken_links, c.source))
