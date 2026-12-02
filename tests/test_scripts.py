@@ -16,6 +16,7 @@ from characterize_data import (
     characterize_data,
     _set_single_thread,
     image_to_thumbnail,
+    inspect_single_file,
 )
 
 
@@ -244,3 +245,39 @@ class TestScripts:
         image = sitk.GetImageFromArray(rgb, isVector=True)
         thumbnail = image_to_thumbnail(image, [16, 16], sitk.sitkNearestNeighbor, 2)
         assert np.abs(sitk.GetArrayViewFromImage(thumbnail) - expected).max() < 1.5
+
+    @pytest.mark.parametrize(
+        "num_components, expected_pixel_type",
+        [
+            (1, "8-bit unsigned integer gray"),
+            (2, None),
+            (3, "vector of 8-bit unsigned integer 3 channels gray"),
+            (4, "vector of 8-bit unsigned integer 4 channels gray"),
+            (5, None),
+        ],
+    )
+    def test_number_of_components(self, num_components, expected_pixel_type, tmp_path):
+        # Only scalar images and 3 or 4 element vector images (RGB, RGBA) are supported.
+        # Other images must be reported as problematic (only the file name, expected
+        # pixel type is None) and not partially inspected.
+        file_name = str(tmp_path / "image.mha")
+        channels = [sitk.Image(10, 12, sitk.sitkUInt8)] * num_components
+        sitk.WriteImage(
+            channels[0] if num_components == 1 else sitk.Compose(channels), file_name
+        )
+        file_info = inspect_single_file(
+            file_name,
+            thumbnail_settings={
+                "thumbnail_sizes": [8, 8],
+                "projection_axis": 2,
+                "interpolator": sitk.sitkNearestNeighbor,
+            },
+        )
+        # images where inspect_single_file should fail and the dictionary only contains the
+        # file name
+        if expected_pixel_type is None:
+            assert file_info == {"files": [file_name]}
+        else:
+            assert file_info["image size"] == (10, 12)
+            assert file_info["pixel type"] == expected_pixel_type
+            assert "thumbnail" in file_info

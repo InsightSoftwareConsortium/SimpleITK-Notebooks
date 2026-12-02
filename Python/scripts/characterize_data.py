@@ -192,7 +192,17 @@ def inspect_image(sitk_image, image_info, meta_data_info, thumbnail_settings):
     thumbnail_settings(dict): Dictionary containing the following keys "thumbnail_sizes", "projection_axis" and
                               "interpolator" which are used to create a thumbnail representing this image that is
                               stored in image_info["thumbnail"].
+
+    Raises
+    ------
+    ValueError: If the image is not a scalar image or a 3 or 4 element vector image (assumed to be RGB
+                and RGBA respectively). For example, images with 2, or 5 and more components are
+                not supported. Nothing is added to image_info for an unsupported image.
     """
+    if sitk_image.GetNumberOfComponentsPerPixel() not in [1, 3, 4]:
+        raise ValueError(
+            "Only scalar images and images with 3 or 4 components per pixel (RGB, RGBA) are supported."
+        )
     np_arr_view = sitk.GetArrayViewFromImage(sitk_image)
     image_info["image size"] = sitk_image.GetSize()
     image_info["image spacing"] = sitk_image.GetSpacing()
@@ -909,6 +919,8 @@ def characterize_data(argv=None):
         b. The file is a corrupt image file.
         c. A SimpleITK imageIO was explicitly specified and it cannot read that file,
            e.g. specifying BMPImageIO and the file is in jpg format.
+        d. The image is not a scalar image or a 3 or 4 element vector image (assumed to be RGB
+           and RGBA respectively), e.g. an image with 2, or 5 and more components.
     These empty lines will not be included in the output csv if the
     --ignore_problems flag is set.
 
