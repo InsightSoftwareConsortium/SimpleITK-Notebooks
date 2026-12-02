@@ -66,9 +66,13 @@ def dir_path(path):
     )
 
 
-def file_path(path):
+def file_path(path, exists=False):
     if os.path.isdir(path):
         raise argparse.ArgumentTypeError(f"Invalid argument ({path}), not a file path.")
+    if exists and not os.path.isfile(path):
+        raise argparse.ArgumentTypeError(
+            f"Invalid argument ({path}), file does not exist."
+        )
     return path
 
 
@@ -341,8 +345,8 @@ def inspect_files(
     root_dir (str): Path to the root of the data directory. Traverse the directory structure
                     and inspect every file (also report non image files, in which
                     case the only valid entry will be the file name).
-    max_processes (int): Maximal number of processes to use in when performing parallel processing.
-                         Only relevant for non-windows systems.
+    max_processes (int): Maximal number of worker processes to use when performing parallel processing.
+                         On Windows the maximal possible value is 61 (limitation of windows, https://bugs.python.org/issue26903).
     disable_tqdm (bool): Display a progress bar, or not.
     imageIO (str): Name of image IO to use. To see the list of registered image IOs use the
                    ImageFileReader::GetRegisteredImageIOs() or print an ImageFileReader.
@@ -548,8 +552,8 @@ def inspect_series(
                     and inspect every series. If the series is comprised of multiple image files
                     they do not have to be in the same directory. The only expectation is that all
                     images from the series are under the root_dir.
-    max_processes (int): Maximal number of processes to use in when performing parallel processing.
-                         Only relevant for non-windows systems.
+    max_processes (int): Maximal number of worker processes to use when performing parallel processing.
+                         On Windows the maximal possible value is 61 (limitation of windows, https://bugs.python.org/issue26903).
     disable_tqdm (bool): Display a progress bar, or not.
     additional_series_tags list(str): List of DICOM tags used to uniquely identify files belonging to the same
                           series. These are in addition to 0020|000e, series instance UID, and
@@ -995,7 +999,7 @@ def characterize_data(argv=None):
     opt_arg_parser = argparse.ArgumentParser(add_help=False)
     opt_arg_parser.add_argument(
         "--configuration_file",
-        type=file_path,
+        type=lambda x: file_path(x, exists=True),
         help="JSON configuration file containing settings for the optional parameters",
     )
     opt_arg_parser.add_argument(
@@ -1332,6 +1336,7 @@ def characterize_data(argv=None):
         f"{os.path.splitext(args.output_file)[0]}_image_size_scatterplot.{'png' if len(df) > PDF_FOMAT_THRESHOLD else 'pdf'}",
         bbox_inches="tight",
     )
+    plt.close(size_fig)
     spacing_ax.set_xlabel("x spacing [mm]")
     spacing_ax.set_ylabel("y spacing [mm]")
     spacing_fig.tight_layout()
@@ -1339,6 +1344,7 @@ def characterize_data(argv=None):
         f"{os.path.splitext(args.output_file)[0]}_image_spacing_scatterplot.{'png' if len(df) > PDF_FOMAT_THRESHOLD else 'pdf'}",
         bbox_inches="tight",
     )
+    plt.close(spacing_fig)
 
     # there is at least one series/file that is grayscale
     if "min intensity" in df.columns:
@@ -1353,6 +1359,7 @@ def characterize_data(argv=None):
                 f"{os.path.splitext(args.output_file)[0]}_min_max_intensity_scatterplot.{'png' if len(df) > PDF_FOMAT_THRESHOLD else 'pdf'}",
                 bbox_inches="tight",
             )
+            plt.close(fig)
 
     return 0
 
