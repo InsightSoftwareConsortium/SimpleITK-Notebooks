@@ -17,15 +17,27 @@ concurrency:
   group: ci-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
+env:
+  OLDEST_PY: '3.11'
+  NEWEST_PY: '3.14'
+
 jobs:
+  # The env context is not available in strategy.matrix, so expose the
+  # versions as a job output.
+  python_versions:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ format('["{0}", "{1}"]', env.OLDEST_PY, env.NEWEST_PY) }}
+    steps:
+    - run: echo "Testing with Python ${{ env.OLDEST_PY }} and ${{ env.NEWEST_PY }}"
   lint:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
-    - name: Set up Python 3.13
+    - name: Set up Python ${{ env.NEWEST_PY }}
       uses: actions/setup-python@v7
       with:
-        python-version: '3.13'
+        python-version: ${{ env.NEWEST_PY }}
     - name: Install and run black for notebooks
       run: |
         python -m pip install --upgrade pip
@@ -37,10 +49,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
-    - name: Set up Python 3.13
+    - name: Set up Python ${{ env.NEWEST_PY }}
       uses: actions/setup-python@v7
       with:
-        python-version: '3.13'
+        python-version: ${{ env.NEWEST_PY }}
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -49,11 +61,11 @@ jobs:
       run: |
         pytest -v --tb=short --analysis=static tests/test_notebooks.py::Test_notebooks::test_python_notebook
   test:
-    needs: static_check
+    needs: [static_check, python_versions]
     strategy:
       matrix:
         os: [windows-latest, macos-latest]
-        python-version: ['3.10', '3.13']
+        python-version: ${{ fromJSON(needs.python_versions.outputs.matrix) }}
         inputs: ["00_ or 01_ or 02_ or 03_ or 04_ or 05_ or 10_ or 20_ or 21_ or 22_ or 300_ or 30_ or 31_ or 32_ or 33_ or 34_ or 35_ or 36_", "51_ or 55_ or 56_ or 60_ or 61_ or 62_ or 63_ or 64_", "65_ or 66_ or 67_ or 68_ or 69_ or 70_ or 71_"]
     runs-on: ${{ matrix.os }}
     steps:
