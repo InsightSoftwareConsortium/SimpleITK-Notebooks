@@ -1,15 +1,23 @@
+import concurrent.futures
 import os
 
 import pytest
 import pathlib
 import hashlib
 import sys
+import numpy as np
 import pandas as pd
+import SimpleITK as sitk
 
 # Add the script source directory to the path so that we can import
 sys.path.append(str(pathlib.Path(__file__).parent.parent.absolute() / "Python/scripts"))
 
-from characterize_data import characterize_data
+from characterize_data import (
+    characterize_data,
+    _set_single_thread,
+    image_to_thumbnail,
+    inspect_single_file,
+)
 
 
 class TestScripts:
@@ -47,13 +55,13 @@ class TestScripts:
                 "per_file_data_characteristics.csv",
                 "per_file",
                 "characterize_data_user_defaults.json",
-                "561519272943948754e5a78a043b66dd",
+                "39ef6b5dcbb2c0572ec241954af5c48c",
             ),
             (
                 "per_series_data_characteristics.csv",
                 "per_series",
                 "characterize_data_user_defaults.json",
-                "9c6aa0ff16e78f7e3d808531caf8cd91",
+                "2707f4fba58ffe1384d3fc1e400936ff",
             ),
         ],
     )
@@ -109,3 +117,167 @@ class TestScripts:
             )
             == result_md5hash
         )
+
+    def test_float_precision_mixed_2d_3d(self, tmp_path):
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        img_2d = sitk.Image(10, 12, sitk.sitkUInt8)
+        img_2d.SetSpacing([0.123456, 0.654321])
+        img_3d = sitk.Image(10, 12, 5, sitk.sitkFloat32)
+        img_3d.SetSpacing([0.123456, 0.654321, 1.987654])
+        sitk.WriteImage(img_2d, data_dir / "image_2d.mha")
+        sitk.WriteImage(img_3d, data_dir / "image_3d.mha")
+        output_file = tmp_path / "output" / "report.csv"
+        assert (
+            characterize_data(
+                [
+                    str(data_dir),
+                    str(output_file),
+                    "per_file",
+                    "--disable_tqdm",
+                    "--float_precision",
+                    "3",
+                ]
+            )
+            == 0
+        )
+        df = pd.read_csv(output_file)
+        assert "axis direction " not in df.columns
+        spacings = {
+            pathlib.Path(eval(row["files"])[0]).name: eval(row["image spacing"])
+            for _, row in df.iterrows()
+        }
+        assert spacings["image_2d.mha"] == (0.123, 0.654)
+        assert spacings["image_3d.mha"] == (0.123, 0.654, 1.988)
+
+    @pytest.mark.parametrize("extra_args", [[], ["--float_precision", "3"]])
+    def test_saved_settings_reusable_as_configuration(self, extra_args, tmp_path):
+        # Regression test: the settings file saved by a run must be usable as the
+        # configuration file of a subsequent run, also when optional parameters
+        # (e.g. float_precision) were not set.
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        sitk.WriteImage(sitk.Image(10, 12, sitk.sitkUInt8), data_dir / "image.png")
+        saved_settings = []
+        configuration_args = []
+        for run in ["first", "second"]:
+            output_dir = tmp_path / run
+            assert (
+                characterize_data(
+                    [
+                        str(data_dir),
+                        str(output_dir / "report.csv"),
+                        "per_file",
+                        "--disable_tqdm",
+                        "--max_processes",
+                        "3",
+                    ]
+                    + (extra_args if run == "first" else configuration_args)
+                )
+                == 0
+            )
+            settings_files = list(output_dir.glob("*characterize_data_settings.json"))
+            assert len(settings_files) == 1
+            saved_settings.append(settings_files[0])
+            configuration_args = ["--configuration_file", str(settings_files[0])]
+        assert saved_settings[0].read_text() == saved_settings[1].read_text()
+
+    def test_worker_processes_single_threaded(self):
+        # Worker processes do not necessarily inherit the parent's global thread
+        # setting (spawn/forkserver start methods), the pool must configure them.
+        original_num_threads = sitk.ProcessObject.GetGlobalDefaultNumberOfThreads()
+        sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(2)
+        try:
+            with concurrent.futures.ProcessPoolExecutor(
+                1, initializer=_set_single_thread
+            ) as executor:
+                num_threads = executor.submit(
+                    sitk.ProcessObject.GetGlobalDefaultNumberOfThreads
+                ).result()
+        finally:
+            sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(original_num_threads)
+        assert num_threads == 1
+
+    def test_thumbnail_mostly_constant_image_retains_intensity_variation(self):
+        # More than 75% of the pixels have the same value so Q1 == Q3, the window
+        # level interval must not collapse and discard the intensity information.
+        arr = np.full((16, 16), 100, dtype=np.uint16)
+        arr.ravel()[:25] = 100 + np.arange(25) * 15
+        thumbnail = image_to_thumbnail(
+            sitk.GetImageFromArray(arr), [16, 16], sitk.sitkNearestNeighbor, 2
+        )
+        assert len(np.unique(sitk.GetArrayViewFromImage(thumbnail))) == 25
+
+    def test_thumbnail_constant_image(self):
+        thumbnail = image_to_thumbnail(
+            sitk.Image(10, 10, sitk.sitkUInt16) + 7, [10, 10], sitk.sitkLinear, 2
+        )
+        assert thumbnail.GetSize() == (10, 10)
+        assert len(np.unique(sitk.GetArrayViewFromImage(thumbnail))) == 1
+
+    def test_thumbnail_single_pixel_size(self):
+        thumbnail = image_to_thumbnail(
+            sitk.Image(20, 10, sitk.sitkUInt8), [1, 1], sitk.sitkNearestNeighbor, 2
+        )
+        assert thumbnail.GetSize() == (1, 1)
+
+    def test_thumbnail_color_image_to_gray(self):
+        # Compare the conversion from RGB to gray (sRGB gamma correction) to a numpy reference.
+        rng = np.random.default_rng(0)
+        rgb = rng.integers(0, 256, (16, 16, 3), dtype=np.uint8)
+        # very dark pixels use the linear part of the gamma correction
+        rgb[0, 0] = (0, 0, 0)
+        rgb[0, 1] = (1, 0, 0)
+        rgb[0, 2] = (0, 1, 0)
+        intensity = (
+            0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+        ) / 255.0
+        gamma_corrected = np.where(
+            intensity <= 0.0031308,
+            12.92 * intensity,
+            1.055 * intensity ** (1 / 2.4) - 0.055,
+        )
+        expected = (
+            (gamma_corrected - gamma_corrected.min())
+            / (gamma_corrected.max() - gamma_corrected.min())
+            * 255
+        )
+        image = sitk.GetImageFromArray(rgb, isVector=True)
+        thumbnail = image_to_thumbnail(image, [16, 16], sitk.sitkNearestNeighbor, 2)
+        assert np.abs(sitk.GetArrayViewFromImage(thumbnail) - expected).max() < 1.5
+
+    @pytest.mark.parametrize(
+        "num_components, expected_pixel_type",
+        [
+            (1, "8-bit unsigned integer gray"),
+            (2, None),
+            (3, "vector of 8-bit unsigned integer 3 channels gray"),
+            (4, "vector of 8-bit unsigned integer 4 channels gray"),
+            (5, None),
+        ],
+    )
+    def test_number_of_components(self, num_components, expected_pixel_type, tmp_path):
+        # Only scalar images and 3 or 4 element vector images (RGB, RGBA) are supported.
+        # Other images must be reported as problematic (only the file name, expected
+        # pixel type is None) and not partially inspected.
+        file_name = str(tmp_path / "image.mha")
+        channels = [sitk.Image(10, 12, sitk.sitkUInt8)] * num_components
+        sitk.WriteImage(
+            channels[0] if num_components == 1 else sitk.Compose(channels), file_name
+        )
+        file_info = inspect_single_file(
+            file_name,
+            thumbnail_settings={
+                "thumbnail_sizes": [8, 8],
+                "projection_axis": 2,
+                "interpolator": sitk.sitkNearestNeighbor,
+            },
+        )
+        # images where inspect_single_file should fail and the dictionary only contains the
+        # file name
+        if expected_pixel_type is None:
+            assert file_info == {"files": [file_name]}
+        else:
+            assert file_info["image size"] == (10, 12)
+            assert file_info["pixel type"] == expected_pixel_type
+            assert "thumbnail" in file_info

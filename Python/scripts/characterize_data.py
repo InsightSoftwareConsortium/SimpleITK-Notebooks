@@ -40,6 +40,7 @@ import json
 import shutil
 import subprocess
 import concurrent.futures
+from concurrent.futures.process import BrokenProcessPool
 from tqdm import tqdm
 import platform
 import copy
@@ -65,9 +66,13 @@ def dir_path(path):
     )
 
 
-def file_path(path):
+def file_path(path, exists=False):
     if os.path.isdir(path):
         raise argparse.ArgumentTypeError(f"Invalid argument ({path}), not a file path.")
+    if exists and not os.path.isfile(path):
+        raise argparse.ArgumentTypeError(
+            f"Invalid argument ({path}), file does not exist."
+        )
     return path
 
 
@@ -96,6 +101,10 @@ def load_optional_parameters(file_name, parser):
         # Convert dictionary to equivalent commandline entries
         # prepend -- to keys as these are optional argparse parameters
         for key, val in configuration_dict.items():
+            # null values (e.g. unset optional parameters in a saved settings
+            # file) mean "use the default", so they are ignored
+            if val is None:
+                continue
             # boolean flags added only if they are true
             if type(val) == bool:
                 if val:
@@ -132,6 +141,15 @@ class RawDescriptionAndDefaultHelpFormatter(
     argparse.RawDescriptionHelpFormatter, argparse.ArgumentDefaultsHelpFormatter
 ):
     pass
+
+
+def _set_single_thread():
+    # Used as the initializer of the process pool executors. The global default
+    # number of threads is a per process setting. Worker processes inherit it from
+    # the parent only when started with fork. With spawn or forkserver (the default
+    # on macOS and Windows, and on Linux with Python 3.14 and later) the workers
+    # start with SimpleITK's default and we need to set it in each worker.
+    sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1)
 
 
 def inspect_grayscale_image(sitk_image, image_info):
@@ -178,7 +196,17 @@ def inspect_image(sitk_image, image_info, meta_data_info, thumbnail_settings):
     thumbnail_settings(dict): Dictionary containing the following keys "thumbnail_sizes", "projection_axis" and
                               "interpolator" which are used to create a thumbnail representing this image that is
                               stored in image_info["thumbnail"].
+
+    Raises
+    ------
+    ValueError: If the image is not a scalar image or a 3 or 4 element vector image (assumed to be RGB
+                and RGBA respectively). For example, images with 2, or 5 and more components are
+                not supported. Nothing is added to image_info for an unsupported image.
     """
+    if sitk_image.GetNumberOfComponentsPerPixel() not in [1, 3, 4]:
+        raise ValueError(
+            "Only scalar images and images with 3 or 4 components per pixel (RGB, RGBA) are supported."
+        )
     np_arr_view = sitk.GetArrayViewFromImage(sitk_image)
     image_info["image size"] = sitk_image.GetSize()
     image_info["image spacing"] = sitk_image.GetSpacing()
@@ -265,7 +293,8 @@ def inspect_single_file(
                                        std intensity,
                                        meta data_1...meta_data_n,
                                        external_program_res_1...external_program_res_m
-    If the given file is not readable by SimpleITK, the only entry in the dictionary
+    If the given file is not readable by SimpleITK, or an error occurs while inspecting
+    the image (e.g. 4D images are not supported), the only entry in the dictionary
     will be the "files" entry.
     """
     # Using a list so that returned csv is consistent with the series based analysis (an
@@ -288,7 +317,9 @@ def inspect_single_file(
             except Exception:
                 file_info[k] = "failed"
     except Exception:
-        pass
+        # Discard partial information, so that all rows with more than the file name(s)
+        # contain complete information (including the thumbnail when requested).
+        file_info = {"files": [file_name]}
     return file_info
 
 
@@ -314,8 +345,8 @@ def inspect_files(
     root_dir (str): Path to the root of the data directory. Traverse the directory structure
                     and inspect every file (also report non image files, in which
                     case the only valid entry will be the file name).
-    max_processes (int): Maximal number of processes to use in when performing parallel processing.
-                         Only relevant for non-windows systems.
+    max_processes (int): Maximal number of worker processes to use when performing parallel processing.
+                         On Windows the maximal possible value is 61 (limitation of windows, https://bugs.python.org/issue26903).
     disable_tqdm (bool): Display a progress bar, or not.
     imageIO (str): Name of image IO to use. To see the list of registered image IOs use the
                    ImageFileReader::GetRegisteredImageIOs() or print an ImageFileReader.
@@ -346,7 +377,9 @@ def inspect_files(
     # Get list of dictionaries describing the results and then combine into a dataframe, faster
     # than appending to the dataframe one by one. Use parallel processing to speed things up.
     res = []
-    with concurrent.futures.ProcessPoolExecutor(max_processes) as executor:
+    with concurrent.futures.ProcessPoolExecutor(
+        max_processes, initializer=_set_single_thread
+    ) as executor:
         futures = (
             executor.submit(
                 partial(
@@ -366,19 +399,20 @@ def inspect_files(
         # bar is disabled if disable_tqdm is True, for example when scheduling a job on a cluster in which case there
         # is no person looking at the progress.
         tqdm_total = len(all_file_names)
-        for file_name, future in tqdm(
-            zip(all_file_names, concurrent.futures.as_completed(futures)),
+        # as_completed returns the futures in the order they finish and not the order they were
+        # submitted. This is fine as each result contains the name of the file it describes.
+        # inspect_single_file does not raise exceptions, problematic files are reported as a
+        # result with only the file name. An exception raised here is therefore a failure of
+        # the process pool (e.g. a worker process died) and aborts the run.
+        for future in tqdm(
+            concurrent.futures.as_completed(futures),
             total=tqdm_total,
             maxinterval=60,
             miniters=tqdm_total // 10,
             disable=disable_tqdm,
             file=sys.stdout,
         ):
-            try:
-                result = future.result()
-                res.append(result)
-            except Exception as e:
-                print(f"Failed process for {file_name}", file=sys.stderr)
+            res.append(future.result())
     return pd.DataFrame(res)
 
 
@@ -453,7 +487,9 @@ def inspect_single_series(series_data, meta_data_info={}, thumbnail_settings={})
                     img.SetMetaData(k, reader.GetMetaData(0, k))
             inspect_image(img, series_info, meta_data_info, thumbnail_settings)
     except Exception:
-        pass
+        # Discard partial information, so that all rows with more than the file names
+        # contain complete information (including the thumbnail when requested).
+        series_info = {"files": series_info["files"]}
     return series_info
 
 
@@ -487,9 +523,9 @@ def get_series_key_fname(file_name, additional_series_tags):
     reader.ReadImageInformation()
     sid = reader.GetMetaData("0020|000e")
     study = reader.GetMetaData("0020|000d")
-    key = f"{sid}:{study}"
-    key += ":".join(
-        [
+    key = ":".join(
+        [sid, study]
+        + [
             reader.GetMetaData(k) if reader.HasMetaDataKey(k) else " "
             for k in additional_series_tags
         ]
@@ -516,8 +552,8 @@ def inspect_series(
                     and inspect every series. If the series is comprised of multiple image files
                     they do not have to be in the same directory. The only expectation is that all
                     images from the series are under the root_dir.
-    max_processes (int): Maximal number of processes to use in when performing parallel processing.
-                         Only relevant for non-windows systems.
+    max_processes (int): Maximal number of worker processes to use when performing parallel processing.
+                         On Windows the maximal possible value is 61 (limitation of windows, https://bugs.python.org/issue26903).
     disable_tqdm (bool): Display a progress bar, or not.
     additional_series_tags list(str): List of DICOM tags used to uniquely identify files belonging to the same
                           series. These are in addition to 0020|000e, series instance UID, and
@@ -549,7 +585,9 @@ def inspect_series(
         all_file_names += [
             os.path.join(os.path.abspath(dir_name), fname) for fname in file_names
         ]
-    with concurrent.futures.ProcessPoolExecutor(max_processes) as executor:
+    with concurrent.futures.ProcessPoolExecutor(
+        max_processes, initializer=_set_single_thread
+    ) as executor:
         futures = (
             executor.submit(
                 partial(
@@ -567,13 +605,18 @@ def inspect_series(
             try:
                 result = future.result()
                 all_series_files[result[0]].append(result[1])
-            except Exception as e:
+            except BrokenProcessPool:
+                # A worker process died, all remaining futures will fail too, abort.
+                raise
+            except Exception:
                 pass
 
     # Get list of dictionaries describing the results and then combine into a dataframe, faster
     # than appending to the dataframe one by one.
     res = []
-    with concurrent.futures.ProcessPoolExecutor(max_processes) as executor:
+    with concurrent.futures.ProcessPoolExecutor(
+        max_processes, initializer=_set_single_thread
+    ) as executor:
         futures = (
             executor.submit(
                 partial(
@@ -591,19 +634,20 @@ def inspect_series(
         # bar is disabled if disable_tqdm is True, for example when scheduling a job on a cluster in which case there
         # is no person looking at the progress.
         tqdm_total = len(all_series_files)
-        for file_names, future in tqdm(
-            zip(all_series_files.values(), concurrent.futures.as_completed(futures)),
+        # as_completed returns the futures in the order they finish and not the order they were
+        # submitted. This is fine as each result contains the names of the files it describes.
+        # inspect_single_series does not raise exceptions, problematic series are reported as a
+        # result with only the file names. An exception raised here is therefore a failure of
+        # the process pool (e.g. a worker process died) and aborts the run.
+        for future in tqdm(
+            concurrent.futures.as_completed(futures),
             total=tqdm_total,
             maxinterval=60,
             miniters=tqdm_total // 10,
             disable=disable_tqdm,
             file=sys.stdout,
         ):
-            try:
-                result = future.result()
-                res.append(result)
-            except Exception as e:
-                print(f"Failed process for {file_names}", file=sys.stderr)
+            res.append(future.result())
     return pd.DataFrame(res)
 
 
@@ -646,6 +690,8 @@ def image_to_thumbnail(img, thumbnail_sizes, interpolator, projection_axis):
         channels = [
             sitk.VectorIndexSelectionCast(img, i, sitk.sitkFloat32) for i in range(3)
         ]
+        # Multi-component images are assumed to have components in [0,255], normalize to [0,1]
+        # for the gamma correction below.
         # linear mapping
         I = (
             1
@@ -653,13 +699,12 @@ def image_to_thumbnail(img, thumbnail_sizes, interpolator, projection_axis):
             * (0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2])
         )
         # nonlinear gamma correction
-        I = (
-            I * sitk.Cast(I <= 0.0031308, sitk.sitkFloat32) * 12.92
-            + I ** (1 / 2.4) * sitk.Cast(I > 0.0031308, sitk.sitkFloat32) * 1.055
-            - 0.055
-        )
+        I = I * sitk.Cast(I <= 0.0031308, sitk.sitkFloat32) * 12.92 + (
+            I ** (1 / 2.4) * 1.055 - 0.055
+        ) * sitk.Cast(I > 0.0031308, sitk.sitkFloat32)
         img = sitk.Cast(sitk.RescaleIntensity(I), sitk.sitkUInt8)
     else:
+        arr_view = sitk.GetArrayViewFromImage(img)
         if img.GetPixelID() != sitk.sitkUInt8:
             # To deal with high dynamic range images that also contain outlier intensities
             # we use window-level intensity mapping and set the window:
@@ -670,33 +715,43 @@ def image_to_thumbnail(img, thumbnail_sizes, interpolator, projection_axis):
             # whisker plots to define whisker lengths).
             w = 1.5
             min_val, q1_val, q3_val, max_val = np.percentile(
-                sitk.GetArrayViewFromImage(img).ravel(), [0, 25, 75, 100]
+                arr_view.ravel(), [0, 25, 75, 100]
             )
-            min_max = [
-                np.max([(1.0 + w) * q1_val - w * q3_val, min_val]),
-                np.min([(1.0 + w) * q3_val - w * q1_val, max_val]),
-            ]
-            wl_image = sitk.IntensityWindowing(
-                img,
-                windowMinimum=min_max[0],
-                windowMaximum=min_max[1],
-                outputMinimum=0.0,
-                outputMaximum=255.0,
-            )
-            img = sitk.Cast(wl_image, sitk.sitkUInt8)
+            window_min = max((1.0 + w) * q1_val - w * q3_val, min_val)
+            window_max = min((1.0 + w) * q3_val - w * q1_val, max_val)
+            # When more than half of the pixels have the same value (e.g. mostly
+            # background) Q1 equals Q3, the window is empty and all of the intensity
+            # information is lost, use the full intensity range instead.
+            if window_max <= window_min:
+                window_min, window_max = min_val, max_val
         else:  # pixel type of uint8
-            img = sitk.IntensityWindowing(
-                img,  # numpy returns its own type np.uint8 which isn't converted implicitly by SimpleITK
-                windowMinimum=int(np.min(sitk.GetArrayViewFromImage(img))),
-                windowMaximum=int(np.max(sitk.GetArrayViewFromImage(img))),
+            window_min = np.min(arr_view)
+            window_max = np.max(arr_view)
+        if window_max > window_min:
+            # numpy returns its own types (e.g. np.uint8) which aren't converted implicitly by SimpleITK
+            img = sitk.Cast(
+                sitk.IntensityWindowing(
+                    img,
+                    windowMinimum=float(window_min),
+                    windowMaximum=float(window_max),
+                    outputMinimum=0.0,
+                    outputMaximum=255.0,
+                ),
+                sitk.sitkUInt8,
             )
+        else:  # constant image, nothing to window
+            constant_image = sitk.Image(img.GetSize(), sitk.sitkUInt8)
+            constant_image.CopyInformation(img)
+            img = constant_image
     # Computations below are simplified if we assume image axes are the
     # standard basis. This is reasonable for the purpose of creating a
     # thumbnail, even when it does not match the actual image information.
     # We therefor enforce it here.
     img.SetDirection([1, 0, 0, 1])
+    # Use max(..., 1) so that images with a single pixel along an axis and thumbnails
+    # with a single pixel along an axis do not result in a zero or infinite spacing.
     new_spacing = [
-        ((osz - 1) * ospc) / (nsz - 1)
+        (max(osz - 1, 1) * ospc) / max(nsz - 1, 1)
         for ospc, osz, nsz in zip(img.GetSpacing(), img.GetSize(), thumbnail_sizes)
     ]
     new_spacing = [max(new_spacing)] * img.GetDimension()
@@ -873,6 +928,9 @@ def characterize_data(argv=None):
         b. The file is a corrupt image file.
         c. A SimpleITK imageIO was explicitly specified and it cannot read that file,
            e.g. specifying BMPImageIO and the file is in jpg format.
+        d. The image is not a scalar image or a 3 or 4 element vector image (assumed to be RGB
+           and RGBA respectively), e.g. an image with 2, or 5 and more components.
+        e. An error occurred while inspecting the image, e.g. 4D images are not supported.
     These empty lines will not be included in the output csv if the
     --ignore_problems flag is set.
 
@@ -941,7 +999,7 @@ def characterize_data(argv=None):
     opt_arg_parser = argparse.ArgumentParser(add_help=False)
     opt_arg_parser.add_argument(
         "--configuration_file",
-        type=file_path,
+        type=lambda x: file_path(x, exists=True),
         help="JSON configuration file containing settings for the optional parameters",
     )
     opt_arg_parser.add_argument(
@@ -1114,7 +1172,9 @@ def characterize_data(argv=None):
     # The combination of these two parallelization approaches can potentially be
     # detrimental, as each of N processes creates M threads which can overwhelm a
     # system if it has less than NM cores. We therefor configure SimpleITK to work
-    # in a single threaded fashion and only use process level parallelization.
+    # in a single threaded fashion and only use process level parallelization. The
+    # worker processes are configured when they are created (initializer=_set_single_thread),
+    # as they do not necessarily inherit this setting from the parent process.
     sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1)
 
     thumbnail_settings = {}
@@ -1206,15 +1266,19 @@ def characterize_data(argv=None):
     float_format_str = None
     if args.float_precision:
         float_format_str = f"%.{args.float_precision}f"
-        df["image spacing"] = df["image spacing"].apply(
-            lambda x: np.round(x, decimals=args.float_precision)
-        )
-        df["image origin"] = df["image origin"].apply(
-            lambda x: np.round(x, decimals=args.float_precision)
-        )
-        df["axis direction "] = df["axis direction"].apply(
-            lambda x: np.round(x, decimals=args.float_precision)
-        )
+        # Round the tuple entries, keeping them as tuples of python floats. Rows
+        # for problematic files contain NaN instead of a tuple, leave those as is.
+        # Don't use np.round on the original tuple because it changes its type to
+        # a numpy array and we want the type to be consistent whether rounding is
+        # applied or not.
+        for column in ["image spacing", "image origin", "axis direction"]:
+            df[column] = df[column].apply(
+                lambda x: (
+                    tuple(round(float(v), args.float_precision) for v in x)
+                    if isinstance(x, tuple)
+                    else x
+                )
+            )
     df.to_csv(args.output_file, index=False, float_format=float_format_str)
 
     # minimal analysis on the image information, detect image duplicates and plot the image size,
@@ -1272,6 +1336,7 @@ def characterize_data(argv=None):
         f"{os.path.splitext(args.output_file)[0]}_image_size_scatterplot.{'png' if len(df) > PDF_FOMAT_THRESHOLD else 'pdf'}",
         bbox_inches="tight",
     )
+    plt.close(size_fig)
     spacing_ax.set_xlabel("x spacing [mm]")
     spacing_ax.set_ylabel("y spacing [mm]")
     spacing_fig.tight_layout()
@@ -1279,6 +1344,7 @@ def characterize_data(argv=None):
         f"{os.path.splitext(args.output_file)[0]}_image_spacing_scatterplot.{'png' if len(df) > PDF_FOMAT_THRESHOLD else 'pdf'}",
         bbox_inches="tight",
     )
+    plt.close(spacing_fig)
 
     # there is at least one series/file that is grayscale
     if "min intensity" in df.columns:
@@ -1293,6 +1359,7 @@ def characterize_data(argv=None):
                 f"{os.path.splitext(args.output_file)[0]}_min_max_intensity_scatterplot.{'png' if len(df) > PDF_FOMAT_THRESHOLD else 'pdf'}",
                 bbox_inches="tight",
             )
+            plt.close(fig)
 
     return 0
 
